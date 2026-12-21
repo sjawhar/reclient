@@ -102,6 +102,152 @@ jobs:
           install bazel-bin/cmd/rewrapper/rewrapper_/rewrapper "$RUNNER_TEMP/release/rewrapper-linux-$ARCH"
           "$RUNNER_TEMP/release/rewrapper-linux-$ARCH" --version
 
+      - name: Set up Go for the loopback recorder
+        if: matrix.arch == 'arm64'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: base/go.mod
+          cache: false
+
+      - name: Exercise the arm64 release against a local Remote Execution API recorder
+        if: matrix.arch == 'arm64'
+        working-directory: base
+        env:
+          GOWORK: 'off'
+          SMOKE_BIN: ${{ runner.temp }}/smoke-bin
+        run: |
+          install -d "$SMOKE_BIN"
+          for name in bootstrap reproxy rewrapper scandeps_server; do
+            install "$RUNNER_TEMP/release/$name-linux-arm64" "$SMOKE_BIN/$name"
+          done
+          cat > "$RUNNER_TEMP/reclient_smoke_test.go" <<'GO'
+          package smoke
+
+          import (
+            "fmt"
+            "net"
+            "os"
+            "os/exec"
+            "path/filepath"
+            "slices"
+            "strings"
+            "sync/atomic"
+            "testing"
+
+            "github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
+            "github.com/bazelbuild/remote-apis-sdks/go/pkg/fakes"
+            repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+            bspb "google.golang.org/genproto/googleapis/bytestream"
+            oppb "google.golang.org/genproto/googleapis/longrunning"
+            "google.golang.org/grpc"
+            "google.golang.org/protobuf/proto"
+            "google.golang.org/protobuf/types/known/anypb"
+          )
+
+          type recorder struct {
+            repb.UnimplementedExecutionServer
+            cas *fakes.CAS
+            calls atomic.Int32
+          }
+
+          var args = []string{"/bin/echo", "remote-reclient-smoke"}
+
+          func (r *recorder) Execute(req *repb.ExecuteRequest, stream repb.Execution_ExecuteServer) error {
+            r.calls.Add(1)
+            a := new(repb.Action)
+            c := new(repb.Command)
+            read := func(d *repb.Digest, m proto.Message) error {
+              b, ok := r.cas.Get(digest.NewFromProtoUnvalidated(d))
+              if !ok {
+                return fmt.Errorf("missing uploaded blob %v", d)
+              }
+              return proto.Unmarshal(b, m)
+            }
+            if err := read(req.ActionDigest, a); err != nil {
+              return err
+            }
+            if err := read(a.CommandDigest, c); err != nil {
+              return err
+            }
+            if !slices.Equal(c.Arguments, args) {
+              return fmt.Errorf("unexpected command: %v", c.Arguments)
+            }
+            out, err := exec.CommandContext(stream.Context(), args[0], args[1:]...).Output()
+            if err != nil {
+              return err
+            }
+            response, err := anypb.New(&repb.ExecuteResponse{Result: &repb.ActionResult{StdoutRaw: out}})
+            if err != nil {
+              return err
+            }
+            return stream.Send(&oppb.Operation{Name: "instance/operations/smoke", Done: true, Result: &oppb.Operation_Response{Response: response}})
+          }
+
+          func TestRelease(t *testing.T) {
+            bin := os.Getenv("SMOKE_BIN")
+            if bin == "" {
+              t.Fatal("SMOKE_BIN must contain the four runnable binaries")
+            }
+            listener, err := net.Listen("tcp", "127.0.0.1:0")
+            if err != nil {
+              t.Fatal(err)
+            }
+            server := grpc.NewServer()
+            cas, ac := fakes.NewCAS(), fakes.NewActionCache()
+            r := &recorder{cas: cas}
+            repb.RegisterExecutionServer(server, r)
+            repb.RegisterContentAddressableStorageServer(server, cas)
+            repb.RegisterCapabilitiesServer(server, fakes.NewExec(t, ac, cas))
+            repb.RegisterActionCacheServer(server, ac)
+            bspb.RegisterByteStreamServer(server, cas)
+            go server.Serve(listener)
+            t.Cleanup(server.Stop)
+            for _, missing := range []bool{true, false} {
+              dir := t.TempDir()
+              addr, cfg := "unix://"+filepath.Join(dir, "reproxy.sock"), filepath.Join(dir, "settings.cfg")
+              settings := fmt.Sprintf("server_address=%s\nservice=%s\ninstance=instance\nservice_no_security=true\nservice_no_auth=true\nlog_dir=%s\nproxy_log_dir=%s\nenable_deps_cache=false\n", addr, listener.Addr(), dir, dir)
+              if missing {
+                settings += "depsscan_connect_timeout=1s\ndepsscanner_address=exec://" + filepath.Join(dir, "missing-scandeps-server") + "\n"
+              }
+              if err := os.WriteFile(cfg, []byte(settings), 0600); err != nil {
+                t.Fatal(err)
+              }
+              boot := []string{"--cfg=" + cfg, "--re_proxy=" + filepath.Join(bin, "reproxy"), "--output_dir=" + dir, "--reproxy_wait_seconds=12"}
+              cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "bootstrap"), boot...)
+              out, err := cmd.CombinedOutput()
+              if err != nil {
+                if missing && strings.Contains(string(out), "scanner") && r.calls.Load() == 0 {
+                  t.Logf("bootstrap rejected an absent scanner: %v: %s", err, out)
+                  continue
+                }
+                t.Fatalf("bootstrap: %v: %s", err, out)
+              }
+              t.Cleanup(func() {
+                stop := exec.Command(filepath.Join(bin, "bootstrap"), append(slices.Clone(boot), "--shutdown")...)
+                if out, err := stop.CombinedOutput(); err != nil {
+                  t.Errorf("bootstrap shutdown: %v: %s", err, out)
+                }
+              })
+              flags := []string{"--server_address=" + addr, "--exec_root=" + dir, "--exec_strategy=remote", "--remote_accept_cache=false", "--reclient_timeout=15s", "--"}
+              wrapper := exec.CommandContext(t.Context(), filepath.Join(bin, "rewrapper"), append(flags, args...)...)
+              wrapper.Dir = dir
+              out, err = wrapper.CombinedOutput()
+              if missing {
+                if err == nil || r.calls.Load() != 0 || !strings.Contains(string(out), "scanner") {
+                  t.Fatalf("missing scanner control: err=%v, calls=%d, output=%q", err, r.calls.Load(), out)
+                }
+                t.Logf("rewrapper refused before Execute without a scanner: %s", out)
+                continue
+              }
+              if err != nil || string(out) != "remote-reclient-smoke\n" || r.calls.Load() != 1 {
+                t.Fatalf("rewrapper: err=%v, calls=%d, output=%q", err, r.calls.Load(), out)
+              }
+              t.Logf("bootstrap started stock reproxy and scandeps_server; rewrapper returned %q after one REAPI Execute", out)
+            }
+          }
+          GO
+          go test -mod=readonly -v -timeout 75s "$RUNNER_TEMP/reclient_smoke_test.go"
+
       - name: Record artifact digests
         env:
           ARCH: ${{ matrix.arch }}
