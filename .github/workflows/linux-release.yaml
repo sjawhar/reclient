@@ -1,0 +1,139 @@
+name: Build Linux reclient release assets
+
+on:
+  push:
+    branches: [ci/linux-arm64-release]
+    paths: [.github/workflows/linux-release.yaml]
+  workflow_dispatch:
+    inputs:
+      base_commit:
+        description: Full commit SHA in bazelbuild/reclient for the unmodified tools
+        default: 2df86f634e1f8213e0e0c32940303ae6da7e589d
+        required: true
+        type: string
+      rewrapper_commit:
+        description: Full commit SHA in the fork for rewrapper (empty builds the unmodified tool)
+        type: string
+      release_tag:
+        description: Existing Git tag to publish (empty builds artifacts without publishing)
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    env:
+      BASE_COMMIT: ${{ inputs.base_commit || '2df86f634e1f8213e0e0c32940303ae6da7e589d' }}
+      WRAPPER_COMMIT: ${{ github.event_name == 'push' && 'e91b44019e2f06aa1071b84aacf9eab012f0eb59' || inputs.rewrapper_commit }}
+    steps:
+      - name: Check inputs and runner architecture
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n "$WRAPPER_COMMIT" ]]; then
+            [[ "$WRAPPER_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          fi
+          if [[ -n "$RELEASE_TAG" ]]; then
+            git check-ref-format "refs/tags/$RELEASE_TAG"
+          fi
+
+      - name: Check out unmodified upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bazelbuild/reclient
+          ref: ${{ env.BASE_COMMIT }}
+          path: base
+          persist-credentials: false
+
+      - name: Check out rewrapper source
+        if: env.WRAPPER_COMMIT != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.WRAPPER_COMMIT }}
+          path: wrapper
+          persist-credentials: false
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@f3f50ea6791b9b0f4c4eeabba4507422426462f5 # 0.9.1
+
+      - name: Build unmodified arm64 proxy, bootstrap and scanner
+        if: matrix.arch == 'arm64'
+        working-directory: base
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE_COMMIT"
+          bazel build --config=clangscandeps --jobs="$(nproc)" \
+            //cmd/reproxy:reproxy //cmd/bootstrap:bootstrap //cmd/scandeps:scandeps_server
+          mkdir -p "$RUNNER_TEMP/release"
+          for name in reproxy bootstrap; do
+            install "bazel-bin/cmd/$name/${name}_/$name" "$RUNNER_TEMP/release/$name-linux-arm64"
+          done
+          install bazel-bin/cmd/scandeps/scandeps_server "$RUNNER_TEMP/release/scandeps_server-linux-arm64"
+
+      - name: Test and build rewrapper
+        working-directory: ${{ env.WRAPPER_COMMIT != '' && 'wrapper' || 'base' }}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          revision=$(git rev-parse HEAD)
+          test "$revision" = "${WRAPPER_COMMIT:-$BASE_COMMIT}"
+          printf 'rewrapper source: %s\n' "$revision"
+          bazel test --config=clangscandeps //internal/pkg/rewrapper:rewrapper_test
+          bazel build --config=clangscandeps //cmd/rewrapper:rewrapper
+          mkdir -p "$RUNNER_TEMP/release"
+          install bazel-bin/cmd/rewrapper/rewrapper_/rewrapper "$RUNNER_TEMP/release/rewrapper-linux-$ARCH"
+          "$RUNNER_TEMP/release/rewrapper-linux-$ARCH" --version
+
+      - name: Record artifact digests
+        env:
+          ARCH: ${{ matrix.arch }}
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          sha256sum -- *-linux-"$ARCH" | tee SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  publish:
+    if: github.repository == 'sjawhar/reclient' && github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+      - name: Verify and publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          ( cd dist/linux-arm64 && sha256sum --check SHA256SUMS )
+          ( cd dist/linux-amd64 && sha256sum --check SHA256SUMS )
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes '' -- "$RELEASE_TAG" \
+            dist/linux-arm64/rewrapper-linux-arm64 dist/linux-arm64/reproxy-linux-arm64 \
+            dist/linux-arm64/bootstrap-linux-arm64 dist/linux-arm64/scandeps_server-linux-arm64 \
+            dist/linux-amd64/rewrapper-linux-amd64
