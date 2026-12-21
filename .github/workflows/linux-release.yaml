@@ -546,14 +546,24 @@ jobs:
             exit 1
           fi
 
-          ( cd dist/linux-amd64-remotetool && sha256sum --check --strict SHA256SUMS )
-          ( cd dist/linux-arm64-remotetool && sha256sum --check --strict SHA256SUMS )
-          ( cd dist/linux-arm64 && sha256sum --check SHA256SUMS )
-          ( cd dist/linux-amd64 && sha256sum --check SHA256SUMS )
+          # Each manifest must name exactly its expected files, and every line must verify; publish only those files.
+          assets=()
+          check_manifest() {
+            local dir=dist/$1 name
+            shift
+            if ! diff -u --label expected --label "$dir/SHA256SUMS" \
+              <(printf '%s\n' "$@" | sort) <(awk '{ print $2 }' "$dir/SHA256SUMS" | sort) >&2; then
+              printf '%s/SHA256SUMS must name exactly: %s\n' "$dir" "$*" >&2
+              exit 1
+            fi
+            ( cd "$dir" && sha256sum --check --strict SHA256SUMS )
+            for name; do
+              assets+=("$dir/$name")
+            done
+          }
+          for arch in amd64 arm64; do
+            check_manifest "linux-$arch" {bootstrap,reproxy,scandeps_server,rewrapper}-linux-"$arch"
+            check_manifest "linux-$arch-remotetool" "remotetool-linux-$arch"
+          done
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes '' -- "$RELEASE_TAG" \
-            dist/linux-arm64/rewrapper-linux-arm64 dist/linux-arm64/reproxy-linux-arm64 \
-            dist/linux-arm64/bootstrap-linux-arm64 dist/linux-arm64/scandeps_server-linux-arm64 \
-            dist/linux-arm64-remotetool/remotetool-linux-arm64 \
-            dist/linux-amd64/bootstrap-linux-amd64 dist/linux-amd64/reproxy-linux-amd64 \
-            dist/linux-amd64/scandeps_server-linux-amd64 dist/linux-amd64/rewrapper-linux-amd64 \
-            dist/linux-amd64-remotetool/remotetool-linux-amd64
+            "${assets[@]}"
