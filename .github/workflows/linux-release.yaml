@@ -14,6 +14,9 @@ on:
       release_tag:
         description: Existing Git tag to publish (empty builds artifacts without publishing)
         type: string
+      remotetool_only:
+        description: Build and verify arm64 remotetool, then add it to an existing release if a tag is supplied
+        type: boolean
       diagnostic_run:
         description: Previous Actions run with an arm64 artifact to diagnose (no build or publish)
         type: string
@@ -61,7 +64,7 @@ jobs:
           done
 
   build:
-    if: inputs.diagnostic_run == ''
+    if: inputs.diagnostic_run == '' && !inputs.remotetool_only
     strategy:
       fail-fast: false
       matrix:
@@ -337,9 +340,158 @@ jobs:
           path: ${{ runner.temp }}/release/
           if-no-files-found: error
 
+  remotetool:
+    if: inputs.diagnostic_run == ''
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bazelbuild/reclient
+          ref: ${{ inputs.base_commit }}
+          path: base
+          persist-credentials: false
+
+      - uses: bazel-contrib/setup-bazel@f3f50ea6791b9b0f4c4eeabba4507422426462f5 # 0.9.1
+
+      - name: Build native arm64 remotetool from unmodified upstream
+        working-directory: base
+        env:
+          BASE_COMMIT: ${{ inputs.base_commit }}
+        run: |
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$BASE_COMMIT"
+          target=@com_github_bazelbuild_remote_apis_sdks//go/cmd/remotetool:remotetool
+          bazel build --config=clangscandeps "$target"
+          binary=$(bazel cquery --config=clangscandeps --output=files "$target")
+          test -x "$binary"
+          mkdir -p "$RUNNER_TEMP/remotetool-release"
+          install "$binary" "$RUNNER_TEMP/remotetool-release/remotetool-linux-arm64"
+          git diff --exit-code "$BASE_COMMIT" --
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: base/go.mod
+          cache: false
+
+      - name: Verify native remotetool digest-only downloads
+        working-directory: base
+        env:
+          GOWORK: 'off'
+          REMOTETOOL: ${{ runner.temp }}/remotetool-release/remotetool-linux-arm64
+        run: |
+          cat > "$RUNNER_TEMP/remotetool_smoke_test.go" <<'GO'
+          package smoke
+
+          import (
+            "bytes"
+            "crypto/sha256"
+            "fmt"
+            "net"
+            "os"
+            "os/exec"
+            "path/filepath"
+            "strings"
+            "sync/atomic"
+            "testing"
+
+            repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+            "github.com/bazelbuild/remote-apis-sdks/go/pkg/fakes"
+            bspb "google.golang.org/genproto/googleapis/bytestream"
+            "google.golang.org/grpc"
+            "google.golang.org/grpc/codes"
+            "google.golang.org/grpc/status"
+          )
+
+          type blobRecorder struct {
+            bspb.UnimplementedByteStreamServer
+            name string
+            blob []byte
+            reads atomic.Int32
+            corrupt atomic.Bool
+          }
+
+          func (r *blobRecorder) Read(req *bspb.ReadRequest, stream bspb.ByteStream_ReadServer) error {
+            if req.GetResourceName() != r.name || req.GetReadOffset() != 0 {
+              return status.Errorf(codes.InvalidArgument, "unexpected blob request: %s", req)
+            }
+            r.reads.Add(1)
+            data := r.blob
+            if r.corrupt.Load() {
+              data = bytes.Clone(data)
+              data[0] ^= 1
+            }
+            return stream.Send(&bspb.ReadResponse{Data: data})
+          }
+
+          func TestDownloadBlob(t *testing.T) {
+            blob := []byte("native arm64 digest fixture\x00\n")
+            want := sha256.Sum256(blob)
+            digest := fmt.Sprintf("%x/%d", want, len(blob))
+            r := &blobRecorder{name: "lean/blobs/" + digest, blob: blob}
+            lis, err := net.Listen("tcp", "127.0.0.1:0")
+            if err != nil {
+              t.Fatal(err)
+            }
+            server := grpc.NewServer()
+            bspb.RegisterByteStreamServer(server, r)
+            repb.RegisterCapabilitiesServer(server, fakes.NewExec(t, fakes.NewActionCache(), fakes.NewCAS()))
+            go server.Serve(lis)
+            t.Cleanup(server.Stop)
+
+            dir := t.TempDir()
+            download := func(path string) ([]byte, error) {
+              cmd := exec.CommandContext(t.Context(), os.Getenv("REMOTETOOL"),
+                "--service="+lis.Addr().String(), "--instance=lean", "--service_no_security",
+                "--operation=download_blob", "--digest="+digest, "--path="+path, "--overwrite",
+                "--log_dir="+dir, "--rpc_timeouts=default=30s")
+              return cmd.CombinedOutput()
+            }
+            r.corrupt.Store(true)
+            corruptPath := filepath.Join(dir, "corrupt")
+            out, err := download(corruptPath)
+            if err == nil || r.reads.Load() != 1 || !strings.Contains(string(out), "calculated digest") ||
+              !strings.Contains(string(out), "expected digest "+digest) {
+              t.Fatalf("same-size corrupt-blob control: err=%v reads=%d output=%s", err, r.reads.Load(), out)
+            }
+            if _, err := os.Stat(corruptPath); !os.IsNotExist(err) {
+              t.Fatalf("corrupt download left an output file: %v", err)
+            }
+            t.Logf("rejected a same-size body with the wrong hash for %s", digest)
+
+            r.corrupt.Store(false)
+            path := filepath.Join(dir, "download")
+            out, err = download(path)
+            if err != nil || r.reads.Load() != 2 {
+              t.Fatalf("download_blob: err=%v reads=%d output=%s", err, r.reads.Load(), out)
+            }
+            got, err := os.ReadFile(path)
+            if err != nil {
+              t.Fatal(err)
+            }
+            if !bytes.Equal(got, blob) || len(got) != len(blob) || sha256.Sum256(got) != want {
+              t.Fatalf("downloaded %x/%d, want %s", sha256.Sum256(got), len(got), digest)
+            }
+            t.Logf("native remotetool downloaded exact bytes for %s", digest)
+          }
+          GO
+          go test -mod=readonly -v -timeout 75s "$RUNNER_TEMP/remotetool_smoke_test.go"
+
+      - name: Record artifact digest
+        working-directory: ${{ runner.temp }}/remotetool-release
+        run: sha256sum remotetool-linux-arm64 | tee SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-arm64-remotetool
+          path: ${{ runner.temp }}/remotetool-release/
+          if-no-files-found: error
+
   publish:
-    if: github.repository == 'sjawhar/reclient' && github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-    needs: build
+    if: >-
+      always() && github.repository == 'sjawhar/reclient' && inputs.diagnostic_run == '' &&
+      inputs.release_tag != '' && needs.remotetool.result == 'success' &&
+      (inputs.remotetool_only || needs.build.result == 'success')
+    needs: [build, remotetool]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -351,10 +503,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          REMOTETOOL_ONLY: ${{ inputs.remotetool_only }}
         run: |
+          ( cd dist/linux-arm64-remotetool && sha256sum --check --strict SHA256SUMS )
+          if [[ "$REMOTETOOL_ONLY" == true ]]; then
+            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+              | jq -e '(.isDraft | not) and ([.assets[].name] | sort) == [
+                  "bootstrap-linux-arm64", "reproxy-linux-arm64", "rewrapper-linux-amd64",
+                  "rewrapper-linux-arm64", "scandeps_server-linux-arm64"]'
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              dist/linux-arm64-remotetool/remotetool-linux-arm64
+            exit 0
+          fi
           ( cd dist/linux-arm64 && sha256sum --check SHA256SUMS )
           ( cd dist/linux-amd64 && sha256sum --check SHA256SUMS )
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes '' -- "$RELEASE_TAG" \
             dist/linux-arm64/rewrapper-linux-arm64 dist/linux-arm64/reproxy-linux-arm64 \
             dist/linux-arm64/bootstrap-linux-arm64 dist/linux-arm64/scandeps_server-linux-arm64 \
-            dist/linux-amd64/rewrapper-linux-amd64
+            dist/linux-amd64/rewrapper-linux-amd64 dist/linux-arm64-remotetool/remotetool-linux-arm64
