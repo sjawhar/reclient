@@ -12,11 +12,8 @@ on:
         description: Full commit SHA in the fork for rewrapper (empty builds the unmodified tool)
         type: string
       release_tag:
-        description: Existing Git tag to publish (empty builds artifacts without publishing)
+        description: Existing Git tag for a new GitHub release (empty builds artifacts without publishing)
         type: string
-      remotetool_only:
-        description: Build and verify both remotetool binaries, then add them to an existing release if a tag is supplied
-        type: boolean
       diagnostic_run:
         description: Previous Actions run with an arm64 artifact to diagnose (no build or publish)
         type: string
@@ -64,7 +61,7 @@ jobs:
           done
 
   build:
-    if: inputs.diagnostic_run == '' && !inputs.remotetool_only
+    if: inputs.diagnostic_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -181,7 +178,6 @@ jobs:
           "$RUNNER_TEMP/release/rewrapper-linux-$ARCH" --version
 
       - name: Set up Go for the loopback recorder
-        if: matrix.arch == 'arm64'
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: base/go.mod
@@ -326,70 +322,24 @@ jobs:
           GO
           go test -mod=readonly -v -timeout 75s "$RUNNER_TEMP/reclient_smoke_test.go"
 
-      - name: Record artifact digests
-        env:
-          ARCH: ${{ matrix.arch }}
-        working-directory: ${{ runner.temp }}/release
-        run: |
-          sha256sum -- *-linux-"$ARCH" | tee SHA256SUMS
-          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-${{ matrix.arch }}
-          path: ${{ runner.temp }}/release/
-          if-no-files-found: error
-
-  remotetool:
-    if: inputs.diagnostic_run == ''
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            machine: x86_64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            machine: aarch64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: bazelbuild/reclient
-          ref: ${{ inputs.base_commit }}
-          path: base
-          persist-credentials: false
-
-      - uses: bazel-contrib/setup-bazel@f3f50ea6791b9b0f4c4eeabba4507422426462f5 # 0.9.1
-
       - name: Build native remotetool from unmodified upstream
         working-directory: base
         env:
-          BASE_COMMIT: ${{ inputs.base_commit }}
           ARCH: ${{ matrix.arch }}
-          MACHINE: ${{ matrix.machine }}
         run: |
-          test "$(uname -m)" = "$MACHINE"
           test "$(git rev-parse HEAD)" = "$BASE_COMMIT"
           target=@com_github_bazelbuild_remote_apis_sdks//go/cmd/remotetool:remotetool
           bazel build --config=clangscandeps "$target"
           binary=$(bazel cquery --config=clangscandeps --output=files "$target")
           test -x "$binary"
-          mkdir -p "$RUNNER_TEMP/remotetool-release"
-          install "$binary" "$RUNNER_TEMP/remotetool-release/remotetool-linux-$ARCH"
+          install "$binary" "$RUNNER_TEMP/release/remotetool-linux-$ARCH"
           git diff --exit-code "$BASE_COMMIT" --
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: base/go.mod
-          cache: false
 
       - name: Verify native remotetool digest-only downloads
         working-directory: base
         env:
           GOWORK: 'off'
-          REMOTETOOL: ${{ runner.temp }}/remotetool-release/remotetool-linux-${{ matrix.arch }}
+          REMOTETOOL: ${{ runner.temp }}/release/remotetool-linux-${{ matrix.arch }}
         run: |
           cat > "$RUNNER_TEMP/remotetool_smoke_test.go" <<'GO'
           package smoke
@@ -488,24 +438,23 @@ jobs:
           GO
           go test -mod=readonly -v -timeout 75s "$RUNNER_TEMP/remotetool_smoke_test.go"
 
-      - name: Record artifact digest
-        working-directory: ${{ runner.temp }}/remotetool-release
+      - name: Record artifact digests
         env:
           ARCH: ${{ matrix.arch }}
-        run: sha256sum "remotetool-linux-$ARCH" | tee SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          sha256sum -- *-linux-"$ARCH" | tee SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-${{ matrix.arch }}-remotetool
-          path: ${{ runner.temp }}/remotetool-release/
+          name: linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/
           if-no-files-found: error
 
   publish:
-    if: >-
-      always() && github.repository == 'sjawhar/reclient' && inputs.diagnostic_run == '' &&
-      inputs.release_tag != '' && needs.remotetool.result == 'success' &&
-      (inputs.remotetool_only || needs.build.result == 'success')
-    needs: [build, remotetool]
+    if: github.repository == 'sjawhar/reclient' && inputs.diagnostic_run == '' && inputs.release_tag != ''
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -517,24 +466,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          REMOTETOOL_ONLY: ${{ inputs.remotetool_only }}
         run: |
-          ( cd dist/linux-amd64-remotetool && sha256sum --check --strict SHA256SUMS )
-          ( cd dist/linux-arm64-remotetool && sha256sum --check --strict SHA256SUMS )
-          if [[ "$REMOTETOOL_ONLY" == true ]]; then
-            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
-              | jq -e '(.isDraft | not) and ([.assets[].name] | sort) == [
-                  "bootstrap-linux-arm64", "reproxy-linux-arm64", "rewrapper-linux-amd64",
-                  "rewrapper-linux-arm64", "scandeps_server-linux-arm64"]'
-            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              dist/linux-amd64-remotetool/remotetool-linux-amd64 \
-              dist/linux-arm64-remotetool/remotetool-linux-arm64
-            exit 0
-          fi
-          ( cd dist/linux-arm64 && sha256sum --check SHA256SUMS )
-          ( cd dist/linux-amd64 && sha256sum --check SHA256SUMS )
+          ( cd dist/linux-arm64 && sha256sum --check --strict SHA256SUMS )
+          ( cd dist/linux-amd64 && sha256sum --check --strict SHA256SUMS )
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes '' -- "$RELEASE_TAG" \
             dist/linux-arm64/rewrapper-linux-arm64 dist/linux-arm64/reproxy-linux-arm64 \
             dist/linux-arm64/bootstrap-linux-arm64 dist/linux-arm64/scandeps_server-linux-arm64 \
-            dist/linux-amd64/rewrapper-linux-amd64 dist/linux-amd64-remotetool/remotetool-linux-amd64 \
-            dist/linux-arm64-remotetool/remotetool-linux-arm64
+            dist/linux-amd64/rewrapper-linux-amd64 dist/linux-amd64/remotetool-linux-amd64 \
+            dist/linux-arm64/remotetool-linux-arm64
