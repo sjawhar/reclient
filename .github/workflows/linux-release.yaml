@@ -1,9 +1,6 @@
 name: Build Linux reclient release assets
 
 on:
-  push:
-    branches: [ci/linux-arm64-release]
-    paths: [.github/workflows/linux-release.yaml]
   workflow_dispatch:
     inputs:
       base_commit:
@@ -17,6 +14,9 @@ on:
       release_tag:
         description: Existing Git tag to publish (empty builds artifacts without publishing)
         type: string
+      diagnostic_run:
+        description: Previous Actions run with an arm64 artifact to diagnose (no build or publish)
+        type: string
 
 permissions:
   contents: read
@@ -26,7 +26,42 @@ defaults:
     shell: bash
 
 jobs:
+  diagnose:
+    if: inputs.diagnostic_run != ''
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.diagnostic_run }}
+          name: linux-arm64
+          path: ${{ runner.temp }}/scanner-diagnostic
+      - name: Run the packaged scanner directly
+        working-directory: ${{ runner.temp }}/scanner-diagnostic
+        run: |
+          test "$(uname -m)" = aarch64
+          sha256sum --check --strict SHA256SUMS
+          scanner="$PWD/scandeps_server-linux-arm64"
+          chmod +x "$scanner"
+          file "$scanner"
+          readelf -dW "$scanner"
+          ldd "$scanner" || printf 'ldd exited %s\n' "$?"
+          "$scanner" --version || printf 'scandeps_server --version exited %s\n' "$?"
+          probe=$(mktemp -d)
+          ulimit -c 0
+          for address in "unix://$probe/depscan.sock" 127.0.0.1:0; do
+            printf '\nScanner address: %s\n' "$address"
+            status=0
+            GLOG_logtostderr=1 timeout --kill-after=2s 8s "$scanner" \
+              --server_address "$address" --cache_dir '' --deps_cache_max_mb 128 \
+              --noenable_deps_cache || status=$?
+            printf 'Direct scanner exit status: %s\n' "$status"
+          done
+
   build:
+    if: inputs.diagnostic_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +75,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       BASE_COMMIT: ${{ inputs.base_commit || '2df86f634e1f8213e0e0c32940303ae6da7e589d' }}
-      WRAPPER_COMMIT: ${{ github.event_name == 'push' && 'e91b44019e2f06aa1071b84aacf9eab012f0eb59' || inputs.rewrapper_commit }}
+      WRAPPER_COMMIT: ${{ inputs.rewrapper_commit }}
     steps:
       - name: Check inputs and runner architecture
         env:
