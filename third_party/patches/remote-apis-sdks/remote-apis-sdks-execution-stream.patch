@@ -1,0 +1,282 @@
+diff --git a/go/pkg/client/exec.go b/go/pkg/client/exec.go
+--- a/go/pkg/client/exec.go
++++ b/go/pkg/client/exec.go
+@@ -242,6 +242,8 @@
+ // The supplied callback is invoked for each streamed Operation metadata update.
+ //
+ // Behavior notes:
++//   - A clean end before a named operation is done resumes it with WaitExecution in the same retry attempt.
++//   - A named done operation is processed without waiting for the stream's trailing status.
+ //   - If WaitExecution returns NOT_FOUND (either on call or mid-stream), the next retry will call
+ //     Execute again, per the Remote Execution API.
+ //   - Certain operation statuses are mapped to errors to drive retries; DeadlineExceeded statuses are
+@@ -250,7 +252,7 @@
+ 	wait := false    // Should we retry by calling WaitExecution instead of Execute?
+ 	opError := false // Are we propagating an Operation status as an error for the retrier's benefit?
+ 	lastOp := &oppb.Operation{}
+-	closure := func(ctx context.Context) (e error) {
++	readStream := func(ctx context.Context) (resume bool, e error) {
+ 		var res regrpc.Execution_ExecuteClient
+ 		if wait {
+ 			res, e = c.WaitExecution(ctx, &repb.WaitExecutionRequest{Name: lastOp.Name})
+@@ -262,14 +264,17 @@
+ 			if wait {
+ 				if st, ok := status.FromError(e); ok && st.Code() == codes.NotFound {
+ 					wait = false
+-					return status.Errorf(codes.Unavailable, "WaitExecution returned NOT_FOUND: retrying Execute: %v", e)
++					return false, status.Errorf(codes.Unavailable, "WaitExecution returned NOT_FOUND: retrying Execute: %v", e)
+ 				}
+ 			}
+-			return e
++			return false, e
+ 		}
+ 		for {
+ 			op, e := res.Recv()
+ 			if e == io.EOF {
++				if wait && lastOp.Name != "" {
++					return true, nil
++				}
+ 				break
+ 			}
+ 			if e != nil {
+@@ -277,10 +282,10 @@
+ 				if wait {
+ 					if st, ok := status.FromError(e); ok && st.Code() == codes.NotFound {
+ 						wait = false
+-						return status.Errorf(codes.Unavailable, "WaitExecution stream returned NOT_FOUND: retrying Execute: %v", e)
++						return false, status.Errorf(codes.Unavailable, "WaitExecution stream returned NOT_FOUND: retrying Execute: %v", e)
+ 					}
+ 				}
+-				return e
++				return false, e
+ 			}
+ 			wait = !op.Done
+ 			lastOp = op
+@@ -290,16 +295,32 @@
+ 					progress(metadata)
+ 				}
+ 			}
++			if op.Done && op.Name != "" {
++				break
++			}
+ 		}
+ 		st := OperationStatus(lastOp)
+ 		if st != nil {
+ 			opError = true
+ 			if st.Code() == codes.DeadlineExceeded {
+-				return nil
++				return false, nil
++			}
++			return false, st.Err()
++		}
++		return false, nil
++	}
++	closure := func(ctx context.Context) error {
++		// Release the stream when a terminal operation lets us stop reading it early.
++		ctx, cancel := context.WithCancel(ctx)
++		defer cancel()
++		for {
++			if resume, err := readStream(ctx); !resume {
++				return err
++			}
++			if err := ctx.Err(); err != nil {
++				return err
+ 			}
+-			return st.Err()
+ 		}
+-		return nil
+ 	}
+ 	err = c.Retrier.Do(ctx, func() error { return c.CallWithTimeout(ctx, "Execute", closure) })
+ 	if err != nil && !opError {
+diff --git a/go/pkg/client/retries_test.go b/go/pkg/client/retries_test.go
+--- a/go/pkg/client/retries_test.go
++++ b/go/pkg/client/retries_test.go
+@@ -42,7 +42,7 @@
+ 	// TODO(jsharpe): This is a hack to work around WaitOperation not existing in some versions of
+ 	// the long running operations API that we need to support.
+ 	opgrpc.OperationsServer
+-	mu               sync.RWMutex     // Protects numCalls.
++	mu               sync.RWMutex     // Protects numCalls and publishes the stream handlers.
+ 	numCalls         map[string]int   // A counter of calls the server encountered thus far, by method.
+ 	muOffset         sync.RWMutex     // Protects initialOffsets.
+ 	initialOffsets   map[string]int64 // Stores an initial offset to verify if retries are started over from a correct offset.
+@@ -53,6 +53,9 @@
+ 	// Test toggles for WaitExecution NOT_FOUND scenarios.
+ 	waitNotFoundOnStart      bool // If true, the first WaitExecution call returns NOT_FOUND before any stream messages.
+ 	waitNotFoundDuringStream bool // If true, the first WaitExecution call sends one in-progress message then returns NOT_FOUND.
++
++	executeStream func(int, regrpc.Execution_ExecuteServer) error
++	waitStream    func(*repb.WaitExecutionRequest, regrpc.Execution_WaitExecutionServer) error
+ }
+ 
+ func (f *flakyServer) incNumCalls(method string) int {
+@@ -198,6 +201,9 @@
+ 
+ func (f *flakyServer) Execute(req *repb.ExecuteRequest, stream regrpc.Execution_ExecuteServer) error {
+ 	numCalls := f.incNumCalls("Execute")
++	if f.executeStream != nil {
++		return f.executeStream(numCalls, stream)
++	}
+ 	if numCalls < 2 {
+ 		return status.Error(codes.Canceled, "transient error!")
+ 	}
+@@ -208,6 +214,9 @@
+ 
+ func (f *flakyServer) WaitExecution(req *repb.WaitExecutionRequest, stream regrpc.Execution_WaitExecutionServer) error {
+ 	numCalls := f.incNumCalls("WaitExecution")
++	if f.waitStream != nil {
++		return f.waitStream(req, stream)
++	}
+ 	if f.waitNotFoundOnStart {
+ 		if numCalls == 1 {
+ 			return status.Error(codes.NotFound, "simulated NOT_FOUND at WaitExecution start")
+@@ -578,6 +587,149 @@
+ 	}
+ }
+ 
++func TestExecuteAndWaitStreamTermination(t *testing.T) {
++	t.Parallel()
++	const name = "operations/original"
++	const replacement = "operations/replacement"
++	for _, tc := range []struct {
++		name          string
++		first         *oppb.Operation
++		streamEnd     error
++		waitNotFound  bool
++		attempts      retry.Attempts
++		wantExecute   int
++		wantWait      int
++		wantPending   bool
++		wantOperation string
++		wantCode      codes.Code
++	}{
++		{
++			name: "clean end before done", first: &oppb.Operation{Name: name}, attempts: 3,
++			wantExecute: 1, wantWait: 1, wantOperation: name,
++		},
++		{
++			name: "unavailable before done", first: &oppb.Operation{Name: name},
++			streamEnd: status.Error(codes.Unavailable, "stream interrupted"), attempts: 3,
++			wantExecute: 1, wantWait: 1, wantOperation: name,
++		},
++		{
++			name: "unavailable after done", first: &oppb.Operation{Name: name, Done: true},
++			streamEnd: status.Error(codes.Unavailable, "stream interrupted"), attempts: 3,
++			wantExecute: 1, wantOperation: name,
++		},
++		{
++			name: "wait not found", first: &oppb.Operation{Name: name},
++			streamEnd: status.Error(codes.Unavailable, "stream interrupted"), waitNotFound: true, attempts: 3,
++			wantExecute: 2, wantWait: 1, wantOperation: replacement,
++		},
++		{
++			name: "clean end spends no error retry", first: &oppb.Operation{Name: name}, attempts: 1,
++			wantExecute: 1, wantWait: 1, wantOperation: name,
++		},
++		{
++			name: "unavailable with no retry left", first: &oppb.Operation{Name: name}, attempts: 1,
++			streamEnd:   status.Error(codes.Unavailable, "stream interrupted"),
++			wantExecute: 1, wantCode: codes.Unavailable,
++		},
++		{
++			name: "empty stream", attempts: 3, wantExecute: 1, wantCode: codes.Unknown,
++		},
++		{
++			name: "unnamed progress", first: &oppb.Operation{}, attempts: 3,
++			wantExecute: 1, wantPending: true,
++		},
++		{
++			name: "unnamed done", first: &oppb.Operation{Done: true}, attempts: 3,
++			wantExecute: 1,
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := setup(t)
++			defer f.shutDown()
++			(&client.Retrier{Backoff: retry.Immediately(tc.attempts), ShouldRetry: retry.TransientOnly}).Apply(f.client)
++
++			result, err := anypb.New(&repb.ExecuteResponse{Result: &repb.ActionResult{StdoutRaw: []byte("remote output")}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			update, err := anypb.New(&repb.ExecuteOperationMetadata{StdoutStreamName: "logstreams/stdout"})
++			if err != nil {
++				t.Fatal(err)
++			}
++			first := tc.first
++			if first != nil {
++				first.Metadata = update
++				if first.Done {
++					first.Result = &oppb.Operation_Response{Response: result}
++				}
++			}
++			done := func(name string) *oppb.Operation {
++				return &oppb.Operation{Name: name, Done: true, Result: &oppb.Operation_Response{Response: result}}
++			}
++			f.fake.mu.Lock()
++			f.fake.executeStream = func(n int, stream regrpc.Execution_ExecuteServer) error {
++				if n == 2 && tc.waitNotFound {
++					return stream.Send(done(replacement))
++				}
++				if n != 1 {
++					return status.Error(codes.FailedPrecondition, "unexpected replacement Execute")
++				}
++				if first != nil {
++					if err := stream.Send(first); err != nil {
++						return err
++					}
++				}
++				return tc.streamEnd
++			}
++			f.fake.waitStream = func(req *repb.WaitExecutionRequest, stream regrpc.Execution_WaitExecutionServer) error {
++				if req.GetName() != name {
++					t.Errorf("WaitExecution name = %q, want %q", req.GetName(), name)
++					return status.Error(codes.InvalidArgument, "wrong operation name")
++				}
++				if tc.waitNotFound {
++					return status.Error(codes.NotFound, "operation expired")
++				}
++				return stream.Send(done(name))
++			}
++			f.fake.mu.Unlock()
++
++			var updates []string
++			op, err := f.client.ExecuteAndWaitProgress(f.ctx, &repb.ExecuteRequest{}, func(md *repb.ExecuteOperationMetadata) {
++				updates = append(updates, md.GetStdoutStreamName())
++			})
++			f.fake.mu.RLock()
++			executeCalls, waitCalls := f.fake.numCalls["Execute"], f.fake.numCalls["WaitExecution"]
++			f.fake.mu.RUnlock()
++			t.Logf("Execute calls: %d; WaitExecution(%q) calls: %d", executeCalls, name, waitCalls)
++			if executeCalls != tc.wantExecute || waitCalls != tc.wantWait {
++				t.Errorf("RPC counts (Execute, WaitExecution) = (%d, %d), want (%d, %d)", executeCalls, waitCalls, tc.wantExecute, tc.wantWait)
++			}
++			if first != nil && !reflect.DeepEqual(updates, []string{"logstreams/stdout"}) {
++				t.Errorf("progress updates = %v, want [logstreams/stdout]", updates)
++			}
++			if tc.wantCode != codes.OK {
++				if status.Code(err) != tc.wantCode || op != nil {
++					t.Errorf("ExecuteAndWaitProgress returned (%v, %v), want no operation and %v", op, err, tc.wantCode)
++				}
++				return
++			}
++			if tc.wantPending {
++				if err != nil || op == nil || op.GetDone() || op.GetName() != "" {
++					t.Fatalf("ExecuteAndWaitProgress returned (%v, %v), want the unnamed progress update", op, err)
++				}
++				return
++			}
++			if err != nil || !op.GetDone() || op.GetName() != tc.wantOperation {
++				t.Fatalf("ExecuteAndWaitProgress returned (%v, %v), want completed %q", op, err, tc.wantOperation)
++			}
++			got := &repb.ExecuteResponse{}
++			if err := op.GetResponse().UnmarshalTo(got); err != nil || string(got.GetResult().GetStdoutRaw()) != "remote output" {
++				t.Errorf("terminal response = (%v, %v), want stdout %q", got, err, "remote output")
++			}
++		})
++	}
++}
++
+ // Verifies that when WaitExecution returns NOT_FOUND immediately (before any stream messages),
+ // the client switches back to Execute on the next retry, per Remote Execution spec.
+ func TestExecuteAndWait_WaitExecutionNotFoundOnStart(t *testing.T) {
