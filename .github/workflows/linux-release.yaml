@@ -8,8 +8,8 @@ on:
         default: 2df86f634e1f8213e0e0c32940303ae6da7e589d
         required: true
         type: string
-      rewrapper_commit:
-        description: Full commit SHA in the fork for rewrapper (empty builds the unmodified tool)
+      patched_release_commit:
+        description: Fork release commit containing both fixes (empty builds the upstream commit)
         type: string
       release_tag:
         description: Existing Git tag for a new GitHub release (empty builds artifacts without publishing)
@@ -20,6 +20,12 @@ on:
 
 permissions:
   contents: read
+
+env:
+  BASE_COMMIT: ${{ inputs.base_commit }}
+  PATCHED_RELEASE_COMMIT: ${{ inputs.patched_release_commit }}
+  SOURCE_COMMIT: ${{ inputs.patched_release_commit || inputs.base_commit }}
+  SOURCE_REPOSITORY: ${{ inputs.patched_release_commit != '' && github.repository || 'bazelbuild/reclient' }}
 
 defaults:
   run:
@@ -73,9 +79,6 @@ jobs:
             arch: arm64
             machine: aarch64
     runs-on: ${{ matrix.runner }}
-    env:
-      BASE_COMMIT: ${{ inputs.base_commit }}
-      WRAPPER_COMMIT: ${{ inputs.rewrapper_commit }}
     steps:
       - name: Check inputs and runner architecture
         env:
@@ -84,37 +87,36 @@ jobs:
         run: |
           test "$(uname -m)" = "$MACHINE"
           [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          if [[ -n "$WRAPPER_COMMIT" ]]; then
-            [[ "$WRAPPER_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n "$PATCHED_RELEASE_COMMIT" ]]; then
+            [[ "$PATCHED_RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           fi
           if [[ -n "$RELEASE_TAG" ]]; then
             git check-ref-format "refs/tags/$RELEASE_TAG"
           fi
 
-      - name: Check out unmodified upstream source
+      - name: Check out the release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: bazelbuild/reclient
-          ref: ${{ env.BASE_COMMIT }}
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_COMMIT }}
           path: base
           persist-credentials: false
-
-      - name: Check out rewrapper source
-        if: env.WRAPPER_COMMIT != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.WRAPPER_COMMIT }}
-          path: wrapper
-          persist-credentials: false
+          fetch-depth: ${{ inputs.patched_release_commit != '' && '0' || '1' }}
 
       - name: Set up Bazel
         uses: bazel-contrib/setup-bazel@f3f50ea6791b9b0f4c4eeabba4507422426462f5 # 0.9.1
 
-      - name: Build unmodified arm64 proxy, bootstrap and scanner
-        if: matrix.arch == 'arm64'
+      - name: Build native proxy, bootstrap and scanner
         working-directory: base
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          test "$(git rev-parse HEAD)" = "$BASE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          if [[ -n "$PATCHED_RELEASE_COMMIT" ]]; then
+            git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+            git diff --exit-code "$BASE_COMMIT" HEAD -- go.mod go.sum
+            sha256sum third_party/patches/remote-apis-sdks/remote-apis-sdks-execution-stream.patch
+          fi
 
           query='mnemonic("CppLink", //cmd/scandeps:scandeps_server_native)'
           original_link=$(bazel aquery --config=clangscandeps --include_param_files "$query")
@@ -152,25 +154,25 @@ jobs:
           bazel build --config=clangscandeps --jobs="$(nproc)" \
             "${package_opts[@]}" \
             //cmd/reproxy:reproxy //cmd/bootstrap:bootstrap //cmd/scandeps:scandeps_server
-          git diff --exit-code "$BASE_COMMIT" --
+          git diff --exit-code "$SOURCE_COMMIT" --
           mkdir -p "$RUNNER_TEMP/release"
           for name in reproxy bootstrap; do
-            install "bazel-bin/cmd/$name/${name}_/$name" "$RUNNER_TEMP/release/$name-linux-arm64"
+            install "bazel-bin/cmd/$name/${name}_/$name" "$RUNNER_TEMP/release/$name-linux-$ARCH"
           done
-          install bazel-bin/cmd/scandeps/scandeps_server "$RUNNER_TEMP/release/scandeps_server-linux-arm64"
+          scanner="$RUNNER_TEMP/release/scandeps_server-linux-$ARCH"
+          install bazel-bin/cmd/scandeps/scandeps_server "$scanner"
           if (( ${#package_opts[@]} )); then
-            readelf --dyn-syms --wide "$RUNNER_TEMP/release/scandeps_server-linux-arm64" \
+            readelf --dyn-syms --wide "$scanner" \
               | jq -eRs 'test("UND[[:space:]]+getentropy@GLIBC_")'
           fi
 
       - name: Test and build rewrapper
-        working-directory: ${{ env.WRAPPER_COMMIT != '' && 'wrapper' || 'base' }}
+        working-directory: base
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          revision=$(git rev-parse HEAD)
-          test "$revision" = "${WRAPPER_COMMIT:-$BASE_COMMIT}"
-          printf 'rewrapper source: %s\n' "$revision"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          printf 'rewrapper source: %s\n' "$SOURCE_COMMIT"
           bazel test --config=clangscandeps //internal/pkg/rewrapper:rewrapper_test
           bazel build --config=clangscandeps //cmd/rewrapper:rewrapper
           mkdir -p "$RUNNER_TEMP/release"
@@ -178,22 +180,21 @@ jobs:
           "$RUNNER_TEMP/release/rewrapper-linux-$ARCH" --version
 
       - name: Set up Go for the loopback recorder
-        if: matrix.arch == 'arm64'
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: base/go.mod
           cache: false
 
-      - name: Exercise the arm64 release against a local Remote Execution API recorder
-        if: matrix.arch == 'arm64'
+      - name: Exercise the native release against a local Remote Execution API recorder
         working-directory: base
         env:
           GOWORK: 'off'
+          ARCH: ${{ matrix.arch }}
           SMOKE_BIN: ${{ runner.temp }}/smoke-bin
         run: |
           install -d "$SMOKE_BIN"
           for name in bootstrap reproxy rewrapper scandeps_server; do
-            install "$RUNNER_TEMP/release/$name-linux-arm64" "$SMOKE_BIN/$name"
+            install "$RUNNER_TEMP/release/$name-linux-$ARCH" "$SMOKE_BIN/$name"
           done
           cat > "$RUNNER_TEMP/reclient_smoke_test.go" <<'GO'
           package smoke
@@ -223,6 +224,9 @@ jobs:
             repb.UnimplementedExecutionServer
             cas *fakes.CAS
             calls atomic.Int32
+            waits atomic.Int32
+            resume bool
+            result atomic.Pointer[oppb.Operation]
           }
 
           var args = []string{"/bin/echo", "remote-reclient-smoke"}
@@ -255,7 +259,21 @@ jobs:
             if err != nil {
               return err
             }
-            return stream.Send(&oppb.Operation{Name: "instance/operations/smoke", Done: true, Result: &oppb.Operation_Response{Response: response}})
+            done := &oppb.Operation{Name: "instance/operations/smoke", Done: true, Result: &oppb.Operation_Response{Response: response}}
+            if r.resume {
+              r.result.Store(done)
+              return stream.Send(&oppb.Operation{Name: done.GetName()})
+            }
+            return stream.Send(done)
+          }
+
+          func (r *recorder) WaitExecution(req *repb.WaitExecutionRequest, stream repb.Execution_WaitExecutionServer) error {
+            r.waits.Add(1)
+            result := r.result.Load()
+            if result == nil || req.GetName() != result.GetName() {
+              return fmt.Errorf("unexpected WaitExecution for %q", req.GetName())
+            }
+            return stream.Send(result)
           }
 
           func TestRelease(t *testing.T) {
@@ -269,7 +287,11 @@ jobs:
             }
             server := grpc.NewServer()
             cas, ac := fakes.NewCAS(), fakes.NewActionCache()
-            r := &recorder{cas: cas}
+            r := &recorder{cas: cas, resume: os.Getenv("PATCHED_RELEASE_COMMIT") != ""}
+            var wantWaits int32
+            if r.resume {
+              wantWaits = 1
+            }
             repb.RegisterExecutionServer(server, r)
             repb.RegisterContentAddressableStorageServer(server, cas)
             repb.RegisterCapabilitiesServer(server, fakes.NewExec(t, ac, cas))
@@ -291,7 +313,7 @@ jobs:
               cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "bootstrap"), boot...)
               out, err := cmd.CombinedOutput()
               if err != nil {
-                if missing && strings.Contains(string(out), "scanner") && r.calls.Load() == 0 {
+                if missing && strings.Contains(string(out), "scanner") && r.calls.Load() == 0 && r.waits.Load() == 0 {
                   t.Logf("bootstrap rejected an absent scanner: %v: %s", err, out)
                   continue
                 }
@@ -308,16 +330,16 @@ jobs:
               wrapper.Dir = dir
               out, err = wrapper.CombinedOutput()
               if missing {
-                if err == nil || r.calls.Load() != 0 || !strings.Contains(string(out), "scanner") {
-                  t.Fatalf("missing scanner control: err=%v, calls=%d, output=%q", err, r.calls.Load(), out)
+                if err == nil || r.calls.Load() != 0 || r.waits.Load() != 0 || !strings.Contains(string(out), "scanner") {
+                  t.Fatalf("missing scanner control: err=%v, Execute=%d, WaitExecution=%d, output=%q", err, r.calls.Load(), r.waits.Load(), out)
                 }
                 t.Logf("rewrapper refused before Execute without a scanner: %s", out)
                 continue
               }
-              if err != nil || string(out) != "remote-reclient-smoke\n" || r.calls.Load() != 1 {
-                t.Fatalf("rewrapper: err=%v, calls=%d, output=%q", err, r.calls.Load(), out)
+              if err != nil || string(out) != "remote-reclient-smoke\n" || r.calls.Load() != 1 || r.waits.Load() != wantWaits {
+                t.Fatalf("rewrapper: err=%v, Execute=%d, WaitExecution=%d (want %d), output=%q", err, r.calls.Load(), r.waits.Load(), wantWaits, out)
               }
-              t.Logf("bootstrap started stock reproxy and scandeps_server; rewrapper returned %q after one REAPI Execute", out)
+              t.Logf("bootstrap started reproxy and scandeps_server; rewrapper returned %q after one Execute and %d WaitExecution calls", out, r.waits.Load())
             }
           }
           GO
@@ -353,29 +375,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: bazelbuild/reclient
-          ref: ${{ inputs.base_commit }}
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_COMMIT }}
           path: base
           persist-credentials: false
 
       - uses: bazel-contrib/setup-bazel@f3f50ea6791b9b0f4c4eeabba4507422426462f5 # 0.9.1
 
-      - name: Build native remotetool from unmodified upstream
+      - name: Build native remotetool from the release source
         working-directory: base
         env:
-          BASE_COMMIT: ${{ inputs.base_commit }}
           ARCH: ${{ matrix.arch }}
           MACHINE: ${{ matrix.machine }}
         run: |
           test "$(uname -m)" = "$MACHINE"
-          test "$(git rev-parse HEAD)" = "$BASE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           target=@com_github_bazelbuild_remote_apis_sdks//go/cmd/remotetool:remotetool
           bazel build --config=clangscandeps "$target"
           binary=$(bazel cquery --config=clangscandeps --output=files "$target")
           test -x "$binary"
           mkdir -p "$RUNNER_TEMP/remotetool-release"
           install "$binary" "$RUNNER_TEMP/remotetool-release/remotetool-linux-$ARCH"
-          git diff --exit-code "$BASE_COMMIT" --
+          git diff --exit-code "$SOURCE_COMMIT" --
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -512,6 +533,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          # Compare the peeled commit so an annotated tag is accepted too.
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
+          tagged_commit=$(awk -v ref="$ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print peeled ? peeled : direct }
+          ' <<< "$refs")
+          if [[ "$tagged_commit" != "$SOURCE_COMMIT" ]]; then
+            printf 'Tag %s resolves to %s, not the built source %s.\n' "$RELEASE_TAG" "$tagged_commit" "$SOURCE_COMMIT" >&2
+            exit 1
+          fi
+
           ( cd dist/linux-amd64-remotetool && sha256sum --check --strict SHA256SUMS )
           ( cd dist/linux-arm64-remotetool && sha256sum --check --strict SHA256SUMS )
           ( cd dist/linux-arm64 && sha256sum --check SHA256SUMS )
@@ -519,5 +553,7 @@ jobs:
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes '' -- "$RELEASE_TAG" \
             dist/linux-arm64/rewrapper-linux-arm64 dist/linux-arm64/reproxy-linux-arm64 \
             dist/linux-arm64/bootstrap-linux-arm64 dist/linux-arm64/scandeps_server-linux-arm64 \
-            dist/linux-amd64/rewrapper-linux-amd64 dist/linux-amd64-remotetool/remotetool-linux-amd64 \
-            dist/linux-arm64-remotetool/remotetool-linux-arm64
+            dist/linux-arm64-remotetool/remotetool-linux-arm64 \
+            dist/linux-amd64/bootstrap-linux-amd64 dist/linux-amd64/reproxy-linux-amd64 \
+            dist/linux-amd64/scandeps_server-linux-amd64 dist/linux-amd64/rewrapper-linux-amd64 \
+            dist/linux-amd64-remotetool/remotetool-linux-amd64
