@@ -116,12 +116,68 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$BASE_COMMIT"
           bazel build --config=clangscandeps --jobs="$(nproc)" \
-            //cmd/reproxy:reproxy //cmd/bootstrap:bootstrap //cmd/scandeps:scandeps_server
+            //cmd/reproxy:reproxy //cmd/bootstrap:bootstrap
           mkdir -p "$RUNNER_TEMP/release"
           for name in reproxy bootstrap; do
             install "bazel-bin/cmd/$name/${name}_/$name" "$RUNNER_TEMP/release/$name-linux-arm64"
           done
+
+          # The legacy getentropy wrapper aborts when native gRPC initializes.
+          # Keep upstream sources intact and let this link use libc getentropy.
+          linker=$(mktemp -d "$RUNNER_TEMP/reclient-linker.XXXXXXXX")
+          cat > "$linker/ld" <<'PY'
+          #!/usr/bin/python3
+          import pathlib
+          import shlex
+          import subprocess
+          import sys
+          import tempfile
+
+
+          def expand(args):
+              for arg in args:
+                  if arg.startswith('@') and pathlib.Path(arg[1:]).is_file():
+                      yield from expand(shlex.split(pathlib.Path(arg[1:]).read_text()))
+                  else:
+                      yield arg
+
+
+          original = sys.argv[1:]
+          args = list(expand(original))
+          filtered = [arg for arg in args if arg != '--wrap=getentropy']
+          if filtered == args:
+              sys.exit(subprocess.call(['/usr/bin/ld', *original]))
+          print('Link scanner with Linux libc getentropy, not the legacy wrapper.', file=sys.stderr)
+          with tempfile.TemporaryDirectory() as work:
+              params = pathlib.Path(work) / 'link.params'
+              params.write_text(shlex.join(filtered) + '\n')
+              sys.exit(subprocess.call(['/usr/bin/ld', '@' + str(params)]))
+          PY
+          chmod +x "$linker/ld"
+
+          cat > "$linker/probe.c" <<'C'
+          #include <unistd.h>
+          int __wrap_getentropy(void *buffer, size_t length) { return 73; }
+          int main(void) {
+            unsigned char byte;
+            int ret = getentropy(&byte, sizeof(byte));
+            return ret == 73 ? 73 : ret != 0;
+          }
+          C
+          cc -Wl,--wrap=getentropy "$linker/probe.c" -o "$linker/probe"
+          status=0
+          "$linker/probe" || status=$?
+          test "$status" = 73
+          printf '%s\n' '-Wl,--wrap=getentropy' "$linker/probe.c" -o "$linker/probe" > "$linker/probe.args"
+          cc -B"$linker/" "@$linker/probe.args"
+          "$linker/probe"
+
+          bazel build --config=clangscandeps --jobs="$(nproc)" \
+            --sandbox_add_mount_pair="$linker" --linkopt="-B$linker/" \
+            //cmd/scandeps:scandeps_server
           install bazel-bin/cmd/scandeps/scandeps_server "$RUNNER_TEMP/release/scandeps_server-linux-arm64"
+          readelf --dyn-syms --wide "$RUNNER_TEMP/release/scandeps_server-linux-arm64" \
+            | jq -eRs 'test("UND[[:space:]]+getentropy@GLIBC_")'
 
       - name: Test and build rewrapper
         working-directory: ${{ env.WRAPPER_COMMIT != '' && 'wrapper' || 'base' }}
