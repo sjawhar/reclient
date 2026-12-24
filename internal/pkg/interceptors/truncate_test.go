@@ -15,16 +15,24 @@
 package interceptors
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 
+	lpb "github.com/bazelbuild/reclient/api/log"
 	ppb "github.com/bazelbuild/reclient/api/proxy"
 
 	cpb "github.com/bazelbuild/remote-apis-sdks/go/api/command"
@@ -44,7 +52,7 @@ func TestTruncateInterceptorHandleUnexpectedResponseTypes(t *testing.T) {
 		{resp: &ppb.RunResponse{ExecutionId: "abc"}, err: nil},
 	}
 
-	interceptor := NewTruncInterceptor(102, os.TempDir())
+	interceptor := newTruncInterceptor(102, os.TempDir(), false)
 
 	for _, tc := range tests {
 		gotResp, gotErr := interceptor(context.Background(), tc.resp, nil, passThroughHandler(tc.err))
@@ -74,7 +82,7 @@ func TestTruncateInterceptorTruncateResponses(t *testing.T) {
 		{lengths: []int{0, 6000, 0}, wantedLengths: []int{0, 5075, 0}},             // don't truncate Result.Msg if it's below the limit
 	}
 
-	interceptor := NewTruncInterceptor(maxSize, os.TempDir())
+	interceptor := newTruncInterceptor(maxSize, os.TempDir(), false)
 	for _, tc := range tests {
 		runResp := createResponse(tc.lengths[0], tc.lengths[1], tc.lengths[2])
 		_, err := interceptor(context.Background(), runResp, nil, passThroughHandler(nil))
@@ -90,6 +98,199 @@ func TestTruncateInterceptorTruncateResponses(t *testing.T) {
 		if !reflect.DeepEqual(tc.wantedLengths, gotLengths) {
 			t.Errorf("%s: Invalid field lengths, wanted: %v, got: %v", desc, tc.wantedLengths, gotLengths)
 		}
+	}
+}
+
+func TestRunCommandResponseLimits(t *testing.T) {
+	const mib = 1 << 20
+	tests := []struct {
+		name             string
+		inputLen         int
+		stdoutLen        int
+		wantOmittedInput bool
+		wantTruncated    bool
+	}{
+		{name: "small response", inputLen: 16, stdoutLen: 2048},
+		{name: "input exceeds response limit", inputLen: 9 * mib, stdoutLen: 2048, wantOmittedInput: true},
+		{name: "input exceeds send cap", inputLen: 33 * mib, stdoutLen: 2048, wantOmittedInput: true},
+		{name: "stdout exceeds response limit", stdoutLen: 9 * mib, wantTruncated: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dumpDir := t.TempDir()
+			command := &cpb.Command{Args: []string{"compile"}}
+			if tc.inputLen > 0 {
+				command.Input = &cpb.InputSpec{VirtualInputs: []*cpb.VirtualInput{{
+					Path: "input", Contents: createBytesSlice(tc.inputLen),
+				}}}
+			}
+			wantFull := createResponse(64, tc.stdoutLen, 3072)
+			wantFull.ActionLog = &lpb.LogRecord{
+				Command:          command,
+				Result:           wantFull.Result,
+				CompletionStatus: lpb.CompletionStatus_STATUS_CACHE_HIT,
+				RemoteMetadata:   &lpb.RemoteMetadata{CacheHit: true, ActionDigest: "action/42"},
+			}
+
+			server := grpc.NewServer(NewReproxyServerOptions(64*mib, 8*mib, dumpDir, false)...)
+			ppb.RegisterCommandsServer(server, echoActionLogServer{response: wantFull})
+			listener := bufconn.Listen(64 * 1024)
+			go server.Serve(listener)
+			t.Cleanup(server.Stop)
+			conn, err := grpc.NewClient("passthrough:///test-reproxy",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					return listener.DialContext(ctx)
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(32*mib)),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { conn.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			got, err := ppb.NewCommandsClient(conn).RunCommand(ctx, &ppb.RunRequest{
+				Command:          command,
+				ExecutionOptions: &ppb.ProxyExecutionOptions{IncludeActionLog: true},
+			})
+			if err != nil {
+				t.Fatalf("RunCommand: %v", err)
+			}
+			size := proto.Size(got)
+			if size > 8*mib {
+				t.Errorf("response = %d bytes, want at most 8 MiB", size)
+			}
+			if tc.wantTruncated {
+				if size < 7*mib {
+					t.Errorf("response = %d bytes, want stdout to use the available space under 8 MiB", size)
+				}
+				for _, stream := range []struct {
+					name string
+					got  []byte
+					full []byte
+				}{
+					{"stdout", got.Stdout, wantFull.Stdout},
+					{"stderr", got.Stderr, wantFull.Stderr},
+				} {
+					marker, kept, ok := bytes.Cut(stream.got, []byte("]..."))
+					if !ok || !bytes.HasPrefix(marker, []byte("[content truncated")) ||
+						len(stream.got) >= len(stream.full) || len(kept) == 0 ||
+						!bytes.HasSuffix(stream.full, kept) {
+						t.Errorf("%s did not retain its suffix with a truncation marker: got %d of %d bytes", stream.name, len(stream.got), len(stream.full))
+					}
+				}
+			} else if !bytes.Equal(got.Stdout, wantFull.Stdout) || !bytes.Equal(got.Stderr, wantFull.Stderr) {
+				t.Errorf("stdout/stderr changed: got %d/%d bytes, want %d/%d", len(got.Stdout), len(got.Stderr), len(wantFull.Stdout), len(wantFull.Stderr))
+			}
+			if !proto.Equal(got.Result, wantFull.Result) || got.ExecutionId != wantFull.ExecutionId {
+				t.Error("response result or execution ID changed")
+			}
+			wantInput := command.Input
+			if tc.wantOmittedInput {
+				wantInput = nil
+			}
+			if !proto.Equal(got.ActionLog.GetCommand().GetInput(), wantInput) {
+				t.Errorf("unexpected action log input, omitted = %v, want %v", got.ActionLog.GetCommand().GetInput() == nil, tc.wantOmittedInput)
+			}
+			if got.ActionLog.GetCompletionStatus() != lpb.CompletionStatus_STATUS_CACHE_HIT ||
+				!proto.Equal(got.ActionLog.GetResult(), wantFull.ActionLog.Result) ||
+				!proto.Equal(got.ActionLog.GetRemoteMetadata(), wantFull.ActionLog.RemoteMetadata) ||
+				!reflect.DeepEqual(got.ActionLog.GetCommand().GetArgs(), []string{"compile"}) {
+				t.Error("action log did not preserve completion status, result, remote metadata, and command arguments")
+			}
+
+			path := filepath.Join(dumpDir, "execution-"+wantFull.ExecutionId+".dump")
+			if !tc.wantOmittedInput && !tc.wantTruncated {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("no dump expected for a small response, stat error: %v", err)
+				}
+				return
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dump := &ppb.RunResponse{}
+			if err := prototext.Unmarshal(data, dump); err != nil {
+				t.Fatalf("reading dumped response: %v", err)
+			}
+			if !proto.Equal(dump, wantFull) {
+				t.Error("dump did not contain the full original response")
+			}
+		})
+	}
+}
+
+type echoActionLogServer struct {
+	ppb.UnimplementedCommandsServer
+	response *ppb.RunResponse
+}
+
+func (s echoActionLogServer) RunCommand(_ context.Context, req *ppb.RunRequest) (*ppb.RunResponse, error) {
+	resp := &ppb.RunResponse{
+		Stdout:      s.response.Stdout,
+		Stderr:      s.response.Stderr,
+		Result:      s.response.Result,
+		ExecutionId: s.response.ExecutionId,
+	}
+	if req.GetExecutionOptions().GetIncludeActionLog() {
+		resp.ActionLog = &lpb.LogRecord{
+			Command:          req.GetCommand(),
+			Result:           s.response.ActionLog.Result,
+			RemoteMetadata:   s.response.ActionLog.RemoteMetadata,
+			CompletionStatus: s.response.ActionLog.CompletionStatus,
+		}
+	}
+	return resp, nil
+}
+
+func TestTruncationDoesNotMutateLoggedAction(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			resp := createResponse(64, 2048, 3072)
+			input := &cpb.InputSpec{VirtualInputs: []*cpb.VirtualInput{{Path: "input", Contents: createBytesSlice(9 * 1024)}}}
+			record := &lpb.LogRecord{Command: &cpb.Command{Input: input}}
+			resp.ActionLog = record
+			interceptor := newTruncInterceptor(8*1024, t.TempDir(), !legacy)
+			if _, err := interceptor(context.Background(), resp, nil, passThroughHandler(nil)); err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(record.GetCommand().GetInput(), input) {
+				t.Error("response truncation removed input from the logger's record")
+			}
+			if legacy {
+				if !proto.Equal(resp.ActionLog.GetCommand().GetInput(), input) {
+					t.Error("legacy truncation removed echoed input")
+				}
+				if len(resp.Stdout) >= 2048 || len(resp.Stderr) >= 3072 {
+					t.Error("legacy truncation did not shorten stdout and stderr")
+				}
+			} else if resp.ActionLog.GetCommand().GetInput() != nil {
+				t.Error("oversized response still echoes input")
+			}
+		})
+	}
+}
+
+func TestOversizedResponseWithBadDump(t *testing.T) {
+	for _, malformed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("malformed-proto=%t", malformed), func(t *testing.T) {
+			dir := t.TempDir()
+			resp := createResponse(64, 9*1024, 0)
+			if malformed {
+				resp.ProtoReflect().SetUnknown([]byte{0xff})
+			} else {
+				dir = filepath.Join(dir, "missing")
+			}
+			interceptor := newTruncInterceptor(8*1024, dir, true)
+			if _, err := interceptor(context.Background(), resp, nil, passThroughHandler(nil)); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(resp.Stdout, []byte("[content truncated]...")) {
+				t.Error("response should be truncated without a dump location")
+			}
+		})
 	}
 }
 

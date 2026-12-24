@@ -397,7 +397,9 @@ func (s *Server) waitForStarted(ctx context.Context) error {
 
 // RunCommand runs a command according to the parameters defined in the RunRequest.
 func (s *Server) RunCommand(ctx context.Context, req *ppb.RunRequest) (*ppb.RunResponse, error) {
-	log.V(1).Infof("Received RunRequest:\n%s", protoencoding.TextWithIndent.Format(req))
+	if log.V(1) {
+		log.Infof("Received RunRequest:\n%s", protoencoding.TextWithIndent.Format(req))
+	}
 	// Intentionally overwriting ctx so that all function calls below will be canceled at server shutdown.
 	ctx = s.withServerDrainCancel(ctx)
 	select {
@@ -807,7 +809,7 @@ func (s *Server) rerunAction(ctx context.Context, a *action) {
 		for _, dir := range act.cmd.OutputDirs {
 			outPaths = append(outPaths, dir)
 		}
-		blobs, resPb, err := s.REClient.GrpcClient.ComputeOutputsToUpload(act.cmd.ExecRoot, act.cmd.WorkingDir, outPaths, filemetadata.NewSingleFlightCache(), act.cmd.InputSpec.SymlinkBehavior, act.cmd.InputSpec.InputNodeProperties)
+		blobs, resPb, err := s.REClient.GrpcClient.ComputeOutputsToUpload(act.cmd.ExecRoot, act.cmd.WorkingDir, outPaths, act.fmc, act.cmd.InputSpec.SymlinkBehavior, act.cmd.InputSpec.InputNodeProperties)
 		if err != nil {
 			log.Warningf("Error computing output directory digests during local rerun attempt:%v with %v", attemptNum, err)
 		}

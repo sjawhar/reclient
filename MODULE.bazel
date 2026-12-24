@@ -165,6 +165,13 @@ go_deps.gazelle_override(
     path = "github.com/bazelbuild/remote-apis-sdks",
 )
 
+# Keep the Go module pin in go.mod. Remove this patch when that pin includes the fix.
+go_deps.module_override(
+    path = "github.com/bazelbuild/remote-apis-sdks",
+    patch_strip = 1,
+    patches = ["//third_party/patches/remote-apis-sdks:remote-apis-sdks-execution-stream.patch"],
+)
+
 # TODO(b/303263153): Remove after remote-apis migrates to bzlmod
 go_deps.gazelle_override(
     build_file_generation = "clean",

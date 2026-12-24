@@ -71,6 +71,11 @@ import (
 	grpcOauth "google.golang.org/grpc/credentials/oauth"
 )
 
+const (
+	maxListenSizeFlag  = "max_listen_size_kb"
+	maxRequestSizeFlag = "max_request_size_kb"
+)
+
 var (
 	homeDir, _ = os.UserHomeDir()
 	labels     = make(map[string]string)
@@ -140,7 +145,8 @@ var (
 	// 8M byte limit for marshaled JSON data is empirically derived. BigQuery's REST API has a 10M upload payload limit, but JSON encoding adds overhead.
 	bqBatchMB = flag.Int("bq_batch_mb", 8, "Batch size in MB for bigquery uploading, defaults to 8MB and should not be larger than 8 MB")
 
-	maxListenSizeKb = flag.Int("max_listen_size_kb", 8*1024, "Maximum grpc listen size in kilobytes for messages from rewrapper")
+	maxListenSizeKb  = flag.Int(maxListenSizeFlag, 8*1024, "RunCommand response truncation threshold in KiB. Also limits requests if set without max_request_size_kb.")
+	maxRequestSizeKb = flag.Int(maxRequestSizeFlag, 64*1024, "Maximum gRPC request size in KiB. If unset and max_listen_size_kb is explicitly set, use that value instead.")
 )
 
 func verifyFlags() {
@@ -260,17 +266,19 @@ func main() {
 	}
 
 	logDir := getLogDir()
-	var opts []grpc.ServerOption
-
-	maxListenBytes := *maxListenSizeKb * 1024
-	truncateInterceptor := interceptors.NewTruncInterceptor(maxListenBytes, logDir)
-	opts = append(
-		opts,
-		grpc.MaxRecvMsgSize(maxListenBytes),
-		grpc.ChainUnaryInterceptor(interceptors.UnaryServerInterceptor, truncateInterceptor),
-		grpc.StreamInterceptor(interceptors.StreamServerInterceptor),
-	)
-	grpcServer := grpc.NewServer(opts...)
+	var listenSizeSet, requestSizeSet bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case maxListenSizeFlag:
+			listenSizeSet = true
+		case maxRequestSizeFlag:
+			requestSizeSet = true
+		}
+	})
+	legacyLimits := listenSizeSet && !requestSizeSet
+	maxResponseBytes := *maxListenSizeKb * 1024
+	maxRequestBytes := *maxRequestSizeKb * 1024
+	grpcServer := grpc.NewServer(interceptors.NewReproxyServerOptions(maxRequestBytes, maxResponseBytes, logDir, legacyLimits)...)
 
 	ctx := context.Background()
 	var ts *grpcOauth.TokenSource
@@ -307,7 +315,7 @@ func main() {
 		log.Exitf("%v", err)
 	}
 
-	st := filemetadata.NewSingleFlightCache()
+	st := reproxy.NewFileMetadataCache()
 
 	subprocCleanup, err := subprocess.Setup()
 	if err != nil {

@@ -2,6 +2,20 @@
 
 ### Reproxy
 
+**`-max_request_size_kb (int)`**
+
+Maximum gRPC request size reproxy accepts, in KiB. Defaults to 65536 (64 MiB).
+
+**`-max_listen_size_kb (int)`**
+
+Threshold for truncating `RunCommand` responses, in KiB. Defaults to 8192
+(8 MiB). If you explicitly set this flag without setting `-max_request_size_kb`,
+the same value also limits requests. This applies to the command line, `RBE_` or
+`FLAG_` environment variables, or the file selected by `-cfg`.
+
+With independent request and response limits, reproxy caps outgoing gRPC
+messages at 32 MiB, the wrapper's receive limit.
+
 **`-service (string)`**
 
 Sets the host (and port) of the remote execution service to connect to.
@@ -377,7 +391,10 @@ to false.
 
 **`-dial_timeout (duration)`**
 
-Timeout for attempting to dial into reproxy. Default is 3 minutes.
+Time limit for retrying `RunCommand` calls to reproxy, starting at the first
+retryable failure. It does not limit how long a running command can take.
+If the retry time expires, rewrapper reports the last gRPC error.
+Defaults to 3 minutes.
 
 ### Bootstrap
 
