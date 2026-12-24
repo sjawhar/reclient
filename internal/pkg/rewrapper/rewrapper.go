@@ -18,6 +18,7 @@ package rewrapper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -42,6 +43,8 @@ const (
 	// WrapperOverheadKey is the key for the wrapper overhead metric passed to the proxy.
 	WrapperOverheadKey = "WrapperOverhead"
 )
+
+var errRetryTimeLimit = errors.New("reproxy RPC retry time limit reached")
 
 var (
 	// backoff has unlimited attempts because retry overall time is controlled by dialTimeout.
@@ -114,14 +117,28 @@ func RunCommand(ctx context.Context, dialTimeout time.Duration, proxy Proxy, cmd
 		return nil, err
 	}
 	var resp *ppb.RunResponse
-	st := time.Now()
-	err = retry.WithPolicy(ctx, shouldRetry, backoff, func() error {
-		if time.Since(st) > dialTimeout {
-			return fmt.Errorf("dial_timeout of %v expired before being able to connect to reproxy", dialTimeout)
+	var lastRPCError error
+	var retryUntil time.Time
+	startRetryWindow := func(err error) bool {
+		if !shouldRetry(err) {
+			return false
 		}
-		resp, err = proxy.RunCommand(ctx, req)
-		return err
+		if retryUntil.IsZero() {
+			retryUntil = time.Now().Add(dialTimeout)
+		}
+		return true
+	}
+	err = retry.WithPolicy(ctx, startRetryWindow, backoff, func() error {
+		if !retryUntil.IsZero() && time.Until(retryUntil) <= 0 {
+			return errRetryTimeLimit
+		}
+		resp, lastRPCError = proxy.RunCommand(ctx, req)
+		return lastRPCError
 	})
+	// Returning a wrapped RPC status from the callback would retry it again.
+	if err == errRetryTimeLimit {
+		err = fmt.Errorf("reproxy RunCommand retry limit (%s) reached: %w", dialTimeout, lastRPCError)
+	}
 	return resp, err
 }
 

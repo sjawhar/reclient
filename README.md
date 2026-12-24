@@ -368,12 +368,11 @@ used flags are:
     proxy. If the build action depends on local environment variables, they
     should be set here, so they're reproduced on the remote worker.
 
-If you are experiencing sporadic timeouts when dialing reproxy, you might
-consider adding:
+If rewrapper gives up while retrying requests to reproxy, see:
 
-*   **dial_timeout** - By default is 3m, if the flag is not set. But for some
-    projects, increasing it up to 10m has proved beneficial in eliminating the
-    timeouts
+*   **dial_timeout** - Time window for starting retries after the first retryable
+    `RunCommand` RPC failure. The default is 3 minutes. If the window expires,
+    rewrapper reports the last RPC error. This setting does not limit a running command.
 
 ### Reproxy
 
