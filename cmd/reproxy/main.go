@@ -307,7 +307,7 @@ func main() {
 		log.Exitf("%v", err)
 	}
 
-	st := filemetadata.NewSingleFlightCache()
+	st := reproxy.NewFileMetadataCache()
 
 	subprocCleanup, err := subprocess.Setup()
 	if err != nil {

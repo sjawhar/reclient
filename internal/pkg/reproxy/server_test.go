@@ -3643,6 +3643,79 @@ func TestCompareWithReruns(t *testing.T) {
 	}
 }
 
+// Compare-mode local reruns must compute output digests with the server's file
+// metadata cache, which reproxy clears before each rerun.
+func TestCompareLocalRerunsUseServerFileMetadataCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test command uses bash")
+	}
+	env, cleanup := fakes.NewTestEnv(t)
+	t.Cleanup(cleanup)
+	fmc := newFileMetadataCache(fileMetadataCacheEntries)
+	env.Client.FileMetadataCache = fmc
+	resMgr := localresources.NewDefaultManager()
+	server := &Server{
+		LocalPool:         NewLocalPool(&subprocess.SystemExecutor{}, resMgr),
+		FileMetadataStore: fmc,
+		MaxHoldoff:        time.Minute,
+		DownloadTmp:       t.TempDir(),
+	}
+	server.Init()
+	server.SetInputProcessor(inputprocessor.NewInputProcessorWithStubDependencyScanner(&stubCPPDependencyScanner{}, false, nil, resMgr), func() {})
+	server.SetREClient(env.Client, func() {})
+	lg, err := logger.New(logger.TextFormat, env.ExecRoot, stats.New(), nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("error initializing logger: %v", err)
+	}
+	server.Logger = lg
+	// Each local run writes the number of local runs so far, so each rerun has a
+	// different output.
+	cmdArgs := []string{"/bin/bash", "-c", fmt.Sprintf("mkdir -p %s && echo run >> runs && wc -l < runs > %s", abPath, abOutPath)}
+	req := &ppb.RunRequest{
+		Command: &cpb.Command{
+			Args:     cmdArgs,
+			ExecRoot: env.ExecRoot,
+			Output:   &cpb.OutputSpec{OutputFiles: []string{abOutPath}},
+		},
+		Labels: map[string]string{"type": "tool", "shallow": "true"},
+		ExecutionOptions: &ppb.ProxyExecutionOptions{
+			ExecutionStrategy:      ppb.ExecutionStrategy_REMOTE_LOCAL_FALLBACK,
+			RemoteExecutionOptions: &ppb.RemoteExecutionOptions{AcceptCached: false, DoNotCache: true},
+			CompareWithLocal:       true,
+			NumLocalReruns:         2,
+			ReclientTimeout:        3600,
+			IncludeActionLog:       true,
+		},
+	}
+	cmd := &command.Command{
+		Identifiers: &command.Identifiers{},
+		Args:        cmdArgs,
+		ExecRoot:    env.ExecRoot,
+		InputSpec:   &command.InputSpec{},
+		OutputFiles: []string{abOutPath},
+	}
+	setPlatformOSFamily(cmd)
+	executionOptions := command.DefaultExecutionOptions()
+	executionOptions.DoNotCache = true
+	env.Set(cmd, executionOptions, &command.Result{Status: command.SuccessResultStatus},
+		&fakes.OutputFile{Path: abOutPath, Contents: "fake-output"},
+	)
+
+	got, err := server.RunCommand(context.Background(), req)
+	if err != nil {
+		t.Fatalf("RunCommand() returned error: %v", err)
+	}
+	server.DrainAndReleaseResources()
+	reruns := got.GetActionLog().GetLocalMetadata().GetRerunMetadata()
+	if len(reruns) != 2 {
+		t.Fatalf("got %d local reruns, want 2: %v", len(reruns), reruns)
+	}
+	first, second := reruns[0].GetOutputFileDigests()[abOutPath], reruns[1].GetOutputFileDigests()[abOutPath]
+	if first == "" || first == second {
+		t.Errorf("local rerun digests of %s = %q, %q; want two different digests", abOutPath, first, second)
+	}
+}
+
 func TestNoRerunWhenNoCompareMode(t *testing.T) {
 	env, cleanup := fakes.NewTestEnv(t)
 	fmc := filemetadata.NewSingleFlightCache()
