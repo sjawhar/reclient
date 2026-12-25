@@ -2,6 +2,21 @@
 
 ### Reproxy
 
+**`-max_request_size_kb (int)`**
+
+Maximum gRPC request size reproxy accepts, in KiB. Defaults to 65536 (64 MiB).
+
+**`-max_listen_size_kb (int)`**
+
+Threshold for truncating `RunCommand` responses, in KiB. Defaults to 8192
+(8 MiB). If you explicitly set this flag without setting `-max_request_size_kb`,
+the same value also limits requests. This applies to the command line, `RBE_` or
+`FLAG_` environment variables, or the file selected by `-cfg`.
+
+Unless only `-max_listen_size_kb` is set, reproxy sends no gRPC message larger
+than 32 MiB, and removes the echoed input list from the action log of a
+`RunCommand` response over the truncation threshold.
+
 **`-service (string)`**
 
 Sets the host (and port) of the remote execution service to connect to.
