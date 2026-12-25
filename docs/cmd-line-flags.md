@@ -369,7 +369,9 @@ to false.
 
 **`-dial_timeout (duration)`**
 
-Timeout for attempting to dial into reproxy. Default is 3 minutes.
+Time window for starting new `RunCommand` attempts after the first retryable
+failure. It does not limit how long a running command can take. When the
+window expires, rewrapper reports the last gRPC error. Defaults to 3 minutes.
 
 ### Bootstrap
 

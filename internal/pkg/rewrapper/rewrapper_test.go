@@ -19,9 +19,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/retry"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -139,11 +141,95 @@ func TestRunCommand(t *testing.T) {
 	}
 }
 
-func TestRunCommandTimeout(t *testing.T) {
-	p := &proxyStub{err: status.Error(codes.Unavailable, "error")}
-	if _, err := RunCommand(context.Background(), time.Second, p, []string{}, &CommandOptions{}); err == nil {
-		t.Fatalf("RunCommand returned no error, expecting dial timeout error")
+func TestRunCommandTimeoutPreservesRPCStatus(t *testing.T) {
+	const detail = "grpc: received message larger than max (12582912 vs. 8388608)"
+	var calls int
+	p := proxyFunc(func(context.Context) (*ppb.RunResponse, error) {
+		calls++
+		return nil, status.Error(codes.ResourceExhausted, detail)
+	})
+	_, err := RunCommand(immediateRetries(t), 0, p, []string{"echo"}, &CommandOptions{})
+	if calls != 1 || status.Code(err) != codes.ResourceExhausted || !strings.Contains(err.Error(), detail) {
+		t.Fatalf("RunCommand: %d calls, got %v; want one call and the size rejection", calls, err)
 	}
+}
+
+func TestRunCommandRetriesTransientRPCStatus(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			var calls int
+			p := proxyFunc(func(context.Context) (*ppb.RunResponse, error) {
+				calls++
+				if calls == 1 {
+					return nil, status.Error(code, "temporarily unavailable")
+				}
+				return &ppb.RunResponse{Stdout: []byte("command ran")}, nil
+			})
+			resp, err := RunCommand(immediateRetries(t), time.Minute, p, []string{"echo"}, &CommandOptions{})
+			if err != nil || calls != 2 || string(resp.GetStdout()) != "command ran" {
+				t.Fatalf("RunCommand: %d calls, response %v, error %v; want one successful retry", calls, resp, err)
+			}
+		})
+	}
+}
+
+func TestRunCommandRetryWindowStartsAfterFirstRPCFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const retryWindow = time.Minute
+		var calls int
+		p := proxyFunc(func(ctx context.Context) (*ppb.RunResponse, error) {
+			if _, ok := ctx.Deadline(); ok {
+				t.Fatal("RunCommand put a deadline on the RPC context")
+			}
+			calls++
+			if calls == 1 {
+				time.Sleep(2 * retryWindow)
+				return nil, status.Error(codes.Unavailable, "connection dropped")
+			}
+			return &ppb.RunResponse{Stdout: []byte("command ran")}, nil
+		})
+		resp, err := RunCommand(t.Context(), retryWindow, p, []string{"echo"}, &CommandOptions{})
+		if err != nil || calls != 2 || string(resp.GetStdout()) != "command ran" {
+			t.Fatalf("RunCommand: %d calls, response %v, error %v; want one successful retry", calls, resp, err)
+		}
+	})
+}
+
+func TestRunCommandRetryWindowExpiresAfterFirstRPCFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			retryWindow = time.Minute
+			detail      = "grpc: received message larger than max (12582912 vs. 8388608)"
+		)
+		// A window that restarts on every failure ends here instead of hanging.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*retryWindow)
+		defer cancel()
+		var calls int
+		p := proxyFunc(func(context.Context) (*ppb.RunResponse, error) {
+			calls++
+			return nil, status.Error(codes.ResourceExhausted, detail)
+		})
+		start := time.Now()
+		_, err := RunCommand(ctx, retryWindow, p, []string{"echo"}, &CommandOptions{})
+		elapsed := time.Since(start)
+		if calls < 2 || status.Code(err) != codes.ResourceExhausted || !strings.Contains(err.Error(), detail) ||
+			elapsed < retryWindow || elapsed > retryWindow+15*time.Second {
+			t.Fatalf("RunCommand: %d calls in %v, error %v; want retries for %v, then the size rejection", calls, elapsed, err, retryWindow)
+		}
+	})
+}
+
+type proxyFunc func(context.Context) (*ppb.RunResponse, error)
+
+func (f proxyFunc) RunCommand(ctx context.Context, _ *ppb.RunRequest, _ ...grpc.CallOption) (*ppb.RunResponse, error) {
+	return f(ctx)
+}
+
+func immediateRetries(t *testing.T) context.Context {
+	t.Helper()
+	ready := make(chan time.Time)
+	close(ready)
+	return context.WithValue(t.Context(), retry.TimeAfterContextKey, func(time.Duration) <-chan time.Time { return ready })
 }
 
 func TestParseVirtualInputs(t *testing.T) {
