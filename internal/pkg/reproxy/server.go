@@ -397,7 +397,9 @@ func (s *Server) waitForStarted(ctx context.Context) error {
 
 // RunCommand runs a command according to the parameters defined in the RunRequest.
 func (s *Server) RunCommand(ctx context.Context, req *ppb.RunRequest) (*ppb.RunResponse, error) {
-	log.V(1).Infof("Received RunRequest:\n%s", protoencoding.TextWithIndent.Format(req))
+	if log.V(1) {
+		log.Infof("Received RunRequest:\n%s", protoencoding.TextWithIndent.Format(req))
+	}
 	// Intentionally overwriting ctx so that all function calls below will be canceled at server shutdown.
 	ctx = s.withServerDrainCancel(ctx)
 	select {

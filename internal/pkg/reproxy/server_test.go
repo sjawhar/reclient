@@ -52,6 +52,8 @@ import (
 	spb "github.com/bazelbuild/reclient/api/scandeps"
 
 	cpb "github.com/bazelbuild/remote-apis-sdks/go/api/command"
+
+	log "github.com/golang/glog"
 )
 
 var cmpLogRecordsOpts = []cmp.Option{
@@ -7141,6 +7143,36 @@ func TestWindowedCountWithWindow(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := wc.Load(); got != 5 {
 		t.Errorf("windowedCount.Load() returned %v wanted 5", got)
+	}
+}
+
+func TestRunCommandDoesNotFormatRequestAtDefaultVerbosity(t *testing.T) {
+	if log.V(1) {
+		t.Skip("verbose logging formats every request")
+	}
+	const argSize = 1 << 20
+	req := &ppb.RunRequest{Command: &cpb.Command{Args: []string{strings.Repeat("a", argSize)}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	server := &Server{}
+
+	// TotalAlloc counts every goroutine's allocations. Other goroutines can only
+	// add bytes, so the smallest of several measurements is the one RunCommand made.
+	var allocated uint64 = math.MaxUint64
+	for range 5 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		// This test depends on RunCommand logging the request before its early returns.
+		_, err := server.RunCommand(ctx, req)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunCommand() returned error %v, want %v", err, context.Canceled)
+		}
+		allocated = min(allocated, after.TotalAlloc-before.TotalAlloc)
+	}
+	t.Logf("RunCommand() allocated %d bytes", allocated)
+	if allocated >= argSize {
+		t.Errorf("RunCommand() allocated %d bytes for a canceled request with a %d-byte argument, want less than the argument size", allocated, argSize)
 	}
 }
 
