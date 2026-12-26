@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
@@ -164,8 +165,14 @@ func New(ctx context.Context, executor executor, cacheDir string, cacheFileMaxMb
 	connectCh := make(chan connectResponse)
 	ctx, cancel := context.WithTimeout(ctx, connTimeout)
 	defer cancel()
+	path, unixSocket := strings.CutPrefix(addr, "unix://")
+	ownedUnixSocket := unixSocket && client.executable != ""
 	go func() {
-		defer close(connectCh)
+		if ownedUnixSocket {
+			if err := waitForUnixListener(ctx, path); err != nil {
+				return // The startup select handles cancellation and stops the child.
+			}
+		}
 		client, capabilities, err := connect(ctx, addr)
 		select {
 		case connectCh <- connectResponse{
@@ -192,6 +199,32 @@ func New(ctx context.Context, executor executor, cacheDir string, cacheFileMaxMb
 		client.client = c.client
 		client.updateCapabilities(c.capabilities)
 		return client, nil
+	}
+}
+
+// A dial before the scanner listens starts gRPC's reconnect backoff even for a healthy child.
+func waitForUnixListener(ctx context.Context, path string) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	var dialer net.Dialer
+	for {
+		conn, err := dialer.DialContext(ctx, "unix", path)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) &&
+			!errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+			return nil // Let the normal connection path report other errors.
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
 	}
 }
 

@@ -18,13 +18,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/bazelbuild/reclient/api/scandeps"
@@ -40,6 +43,8 @@ import (
 
 // A stub Executor class that records actions but does not actually execute a command.
 type stubExecutor struct {
+	start func() error
+
 	// The error (if non-nil) to return from ExecuteInBackground().
 	err error
 	// Output: the Context passed to ExecuteInBackground().
@@ -130,6 +135,9 @@ func (e *stubExecutor) ExecuteInBackground(ctx context.Context, cmd *command.Com
 	e.cmd = cmd
 	e.oe = oe
 	e.ch = ch
+	if e.err == nil && e.start != nil {
+		return e.start()
+	}
 	return e.err
 }
 
@@ -340,6 +348,179 @@ func TestNew_StartDelayedConnect(t *testing.T) {
 	default:
 		// No Cancel() call. Expected.
 	}
+}
+
+func TestNew_UnixScannerReadiness(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires a Unix domain socket on Linux or macOS")
+	}
+	// Keep the socket path short on macOS and under Bazel.
+	dir, err := os.MkdirTemp("/tmp", "scandeps-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	proxyAddress := "unix://" + filepath.Join(dir, "reproxy.sock")
+	scannerPath := filepath.Join(dir, "depscan.sock")
+	scannerAddress := "unix://" + scannerPath
+	const connTimeout = 30 * time.Second
+
+	for _, name := range []string{"listener_ready", "bound_then_ready", "child_exits", "timeout_absent"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				exec := &stubExecutor{}
+				var listenBoundSocket func() error
+				if name == "bound_then_ready" {
+					fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer os.Remove(scannerPath)
+					defer syscall.Close(fd)
+					exec.start = func() error {
+						// Bind after startService removes any pre-existing socket.
+						return syscall.Bind(fd, &syscall.SockaddrUnix{Name: scannerPath})
+					}
+					listenBoundSocket = func() error {
+						return syscall.Listen(fd, syscall.SOMAXCONN)
+					}
+				}
+				allowListen := make(chan struct{})
+				listening := make(chan error, 1)
+				go func() {
+					select {
+					case <-allowListen:
+					case <-ctx.Done():
+						return
+					}
+					if listenBoundSocket != nil {
+						listening <- listenBoundSocket()
+						return
+					}
+					listener, err := net.Listen("unix", scannerPath)
+					listening <- err
+					if err == nil {
+						defer listener.Close()
+						<-ctx.Done()
+					}
+				}()
+
+				wantCapabilities := &pb.CapabilitiesResponse{ExpectsResourceDir: true}
+				var dialErrors []error
+				connect := func(ctx context.Context, address string) (pb.CPPDepsScannerClient, *pb.CapabilitiesResponse, error) {
+					if address != scannerAddress {
+						return nil, nil, fmt.Errorf("connect address = %q, want %q", address, scannerAddress)
+					}
+					conn, err := (&net.Dialer{}).DialContext(ctx, "unix", scannerPath)
+					dialErrors = append(dialErrors, err)
+					if err != nil {
+						return nil, nil, err
+					}
+					conn.Close()
+					return &stubClient{}, wantCapabilities, nil
+				}
+				type startupResult struct {
+					client *DepsScannerClient
+					err    error
+				}
+				result := make(chan startupResult, 1)
+				go func() {
+					client, err := New(ctx, exec, "", 0, false, "", "exec://test_exec", proxyAddress, connTimeout, connect)
+					result <- startupResult{client, err}
+				}()
+
+				// Let any runnable connect attempt finish while the listener is still held.
+				synctest.Wait()
+				if len(dialErrors) != 0 {
+					t.Fatalf("New() dialed before the Unix scanner was listening: %v", dialErrors)
+				}
+				select {
+				case got := <-result:
+					t.Fatalf("New() returned before the Unix scanner was listening: %v", got.err)
+				default:
+				}
+				if exec.ch == nil {
+					t.Fatal("New() did not start the scanner")
+				}
+
+				if name == "child_exits" {
+					wantErr := errors.New("scanner exited")
+					select {
+					case exec.ch <- &command.Result{Err: wantErr}:
+					case got := <-result:
+						t.Fatalf("New() returned before observing scanner exit: %v", got.err)
+					}
+					got := <-result
+					synctest.Wait()
+					if got.client != nil || !errors.Is(got.err, wantErr) || len(dialErrors) != 0 {
+						t.Fatalf("New() after scanner exit = (%v, %v), dials = %v, want nil client, scanner exit error and no dials", got.client, got.err, dialErrors)
+					}
+					return
+				}
+
+				if name == "timeout_absent" {
+					returned := make(chan struct{})
+					defer close(returned)
+					go func() {
+						select {
+						case <-exec.ctx.Done():
+						case <-returned:
+							return
+						}
+						select {
+						case exec.ch <- command.NewResultFromExitCode(0):
+						case <-returned:
+						}
+					}()
+					select {
+					case got := <-result:
+						synctest.Wait()
+						if got.client != nil || !errors.Is(got.err, context.DeadlineExceeded) || len(dialErrors) != 0 {
+							t.Fatalf("New() with no listener = (%v, %v), dials = %v, want nil client, deadline exceeded and no dials", got.client, got.err, dialErrors)
+						}
+						if exec.ctx.Err() != context.Canceled {
+							t.Errorf("scanner context error = %v, want context.Canceled", exec.ctx.Err())
+						}
+					case <-time.After(2 * connTimeout):
+						t.Fatal("New() did not return after its connection deadline")
+					}
+					return
+				}
+
+				if listenBoundSocket != nil {
+					info, err := os.Lstat(scannerPath)
+					if err != nil || info.Mode()&os.ModeSocket == 0 {
+						t.Fatalf("bound Unix socket = (%v, %v), want a socket at %q", info, err, scannerPath)
+					}
+				}
+				close(allowListen)
+				if err := <-listening; err != nil {
+					t.Fatalf("start Unix listener: %v", err)
+				}
+				got := <-result
+				synctest.Wait()
+				if got.err != nil || got.client == nil {
+					t.Fatalf("New() after listen = (%v, %v), want a connected client", got.client, got.err)
+				}
+				if len(dialErrors) != 1 || dialErrors[0] != nil || got.client.Capabilities() != wantCapabilities {
+					t.Errorf("New() dials = %v, capabilities = %v, want one successful dial and %v", dialErrors, got.client.Capabilities(), wantCapabilities)
+				}
+			})
+		})
+	}
+
+	t.Run("unmanaged", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// An externally configured address must reach connect even before a local listener exists.
+			svc := &testService{stubClient: &stubClient{}}
+			client, err := New(context.Background(), nil, "", 0, false, "", scannerAddress, proxyAddress, connTimeout, svc.connect)
+			if err != nil || client == nil || svc.connectCount.Load() != 1 {
+				t.Fatalf("New() for unmanaged scanner = (%v, %v), connect calls = %d, want a client and one call", client, err, svc.connectCount.Load())
+			}
+		})
+	})
 }
 
 // TestStopService_Success tests that a call to stopService (trivially called by the exported
